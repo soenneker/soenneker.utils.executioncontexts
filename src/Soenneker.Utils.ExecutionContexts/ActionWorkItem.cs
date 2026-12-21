@@ -7,17 +7,23 @@ namespace Soenneker.Utils.ExecutionContexts;
 
 internal sealed class ActionWorkItem<TState> : IThreadPoolWorkItem, IValueTaskSource
 {
-    private readonly Action<TState> _action;
-    private readonly TState _state;
-    private readonly CancellationToken _cancellationToken;
+    // Keep at most one consumed item per closed type. Never retain caller state in the cache.
+    private static ActionWorkItem<TState>? _cached;
+
+    private Action<TState> _action = null!;
+    private TState _state = default!;
+    private CancellationToken _cancellationToken;
     private ManualResetValueTaskSourceCore<bool> _source;
 
-    internal ActionWorkItem(Action<TState> action, TState state, CancellationToken cancellationToken)
+    private ActionWorkItem() => _source.RunContinuationsAsynchronously = true;
+
+    internal static ActionWorkItem<TState> Rent(Action<TState> action, TState state, CancellationToken cancellationToken)
     {
-        _action = action;
-        _state = state;
-        _cancellationToken = cancellationToken;
-        _source.RunContinuationsAsynchronously = true;
+        var item = Interlocked.Exchange(ref _cached, null) ?? new ActionWorkItem<TState>();
+        item._action = action;
+        item._state = state;
+        item._cancellationToken = cancellationToken;
+        return item;
     }
 
     internal ValueTask Task => new(this, _source.Version);
@@ -38,7 +44,15 @@ internal sealed class ActionWorkItem<TState> : IThreadPoolWorkItem, IValueTaskSo
 
     ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _source.GetStatus(token);
 
-    void IValueTaskSource.GetResult(short token) => _source.GetResult(token);
+    void IValueTaskSource.GetResult(short token)
+    {
+        _source.GetResult(token);
+        _action = null!;
+        _state = default!;
+        _cancellationToken = default;
+        _source.Reset();
+        Interlocked.CompareExchange(ref _cached, this, null);
+    }
 
     void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
         _source.OnCompleted(continuation, state, token, flags);

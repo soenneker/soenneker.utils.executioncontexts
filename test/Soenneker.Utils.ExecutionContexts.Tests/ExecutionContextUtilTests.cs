@@ -101,4 +101,40 @@ public sealed class ExecutionContextUtilTests : UnitTest
         await Assert.That(holder.Value).IsFalse();
     }
 
+    [Test]
+    public async ValueTask Concurrent_offloads_keep_results_and_actions_separate(CancellationToken cancellationToken)
+    {
+        var context = new SynchronizationContext();
+        var tasks = new ValueTask<int>[32];
+        var actions = new ValueTask[32];
+        int[] counts = new int[tasks.Length];
+
+        for (int round = 0; round < 32; round++)
+        {
+            SynchronizationContext? previous = SynchronizationContext.Current;
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(context);
+                for (int i = 0; i < tasks.Length; i++)
+                {
+                    tasks[i] = ExecutionContextUtil.RunInlineOrOffload(static n => n * 2, round + i, cancellationToken);
+                    actions[i] = ExecutionContextUtil.RunInlineOrOffload(static state =>
+                    {
+                        Interlocked.Increment(ref state.Counts[state.Index]);
+                    }, (Counts: counts, Index: i), cancellationToken);
+                }
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(previous);
+            }
+
+            for (int i = tasks.Length - 1; i >= 0; i--)
+            {
+                await actions[i];
+                if (await tasks[i] != (round + i) * 2 || counts[i] != round + 1)
+                    throw new InvalidOperationException("An offloaded operation used another call's state.");
+            }
+        }
+    }
 }
